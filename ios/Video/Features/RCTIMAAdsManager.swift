@@ -4,17 +4,14 @@
 
     class RCTIMAAdsManager: NSObject, IMAAdsLoaderDelegate, IMAAdsManagerDelegate, IMALinkOpenerDelegate {
         private weak var _video: RCTVideo?
-        private var _isPictureInPictureActive: () -> Bool
 
         /* Entry point for the SDK. Used to make ad requests. */
         private var adsLoader: IMAAdsLoader!
         /* Main point of interaction with the SDK. Created by the SDK as the result of an ad request. */
         private var adsManager: IMAAdsManager!
 
-        init(video: RCTVideo!, isPictureInPictureActive: @escaping () -> Bool) {
+        init(video: RCTVideo) {
             _video = video
-            _isPictureInPictureActive = isPictureInPictureActive
-
             super.init()
         }
 
@@ -50,7 +47,11 @@
         }
 
         func releaseAds() {
+            adsLoader?.delegate = nil
+            adsLoader = nil
             guard let adsManager else { return }
+            self.adsManager = nil
+            adsManager.delegate = nil
             // Destroy AdsManager may be delayed for a few milliseconds
             // But what we want is it stopped producing sound immediately
             // Issue found on tvOS 17, or iOS if view detach & STARTED event happen at the same moment
@@ -71,8 +72,8 @@
 
         // MARK: - IMAAdsLoaderDelegate
 
-        func adsLoader(_: IMAAdsLoader, adsLoadedWith adsLoadedData: IMAAdsLoadedData) {
-            guard let _video else { return }
+        func adsLoader(_ loader: IMAAdsLoader, adsLoadedWith adsLoadedData: IMAAdsLoadedData) {
+            guard loader === adsLoader, let _video else { return }
             // Grab the instance of the IMAAdsManager and set yourself as the delegate.
             adsManager = adsLoadedData.adsManager
             adsManager?.delegate = self
@@ -85,28 +86,28 @@
             adsManager.initialize(with: adsRenderingSettings)
         }
 
-        func adsLoader(_: IMAAdsLoader, failedWith adErrorData: IMAAdLoadingErrorData) {
+        func adsLoader(_ loader: IMAAdsLoader, failedWith adErrorData: IMAAdLoadingErrorData) {
+            guard loader === adsLoader else { return }
             if adErrorData.adError.message != nil {
                 print("Error loading ads: " + adErrorData.adError.message!)
             }
 
-            _video?.setPaused(false)
+            _video?.setContentPausedForAd(false)
         }
 
         // MARK: - IMAAdsManagerDelegate
 
         func adsManager(_ adsManager: IMAAdsManager, didReceive event: IMAAdEvent) {
-            guard let _video else { return }
+            guard adsManager === self.adsManager, let _video else { return }
             // Mute ad if the main player is muted
             if _video.isMuted() {
                 adsManager.volume = 0
             }
             // Play each ad once it has been loaded
             if event.type == IMAAdEventType.LOADED {
-                if _isPictureInPictureActive() {
-                    return
-                }
-                adsManager.start()
+                _video.adDidLoad { [weak adsManager] in adsManager?.start() }
+            } else if event.type == .STARTED || event.type == .RESUME {
+                _video.pauseAdIfBlocked()
             }
 
             if _video.onReceiveAdEvent != nil {
@@ -127,7 +128,8 @@
             }
         }
 
-        func adsManager(_: IMAAdsManager, didReceive error: IMAAdError) {
+        func adsManager(_ manager: IMAAdsManager, didReceive error: IMAAdError) {
+            guard manager === adsManager else { return }
             if error.message != nil {
                 print("AdsManager error: " + error.message!)
             }
@@ -147,25 +149,32 @@
             }
 
             // Fall back to playing content
-            _video.setPaused(false)
+            _video.setContentPausedForAd(false)
         }
 
-        func adsManagerDidRequestContentPause(_: IMAAdsManager) {
+        func adsManagerDidRequestContentPause(_ manager: IMAAdsManager) {
+            guard manager === adsManager else { return }
             // Pause the content for the SDK to play ads.
-            _video?.setPaused(true)
+            _video?.setContentPausedForAd(true)
             _video?.setAdPlaying(true)
         }
 
-        func adsManagerDidRequestContentResume(_: IMAAdsManager) {
+        func adsManagerDidRequestContentResume(_ manager: IMAAdsManager) {
+            guard manager === adsManager else { return }
             // Resume the content since the SDK is done playing ads (at least for now).
-            _video?.setAdPlaying(false)
-            _video?.setPaused(false)
+            _video?.setContentPausedForAd(false)
         }
 
         // MARK: - IMALinkOpenerDelegate
 
-        func linkOpenerDidClose(inAppLink _: NSObject) {
-            adsManager?.resume()
+        func linkOpenerWillOpen(inAppLink opener: NSObject) {
+            guard adsManager != nil else { return }
+            _video?.adLinkWillOpen(opener)
+        }
+
+        func linkOpenerDidClose(inAppLink opener: NSObject) {
+            guard adsManager != nil else { return }
+            _video?.adLinkDidClose(opener)
         }
 
         // MARK: - Helpers

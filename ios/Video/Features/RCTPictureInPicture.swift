@@ -7,106 +7,148 @@ import React
 #if os(iOS)
     class RCTPictureInPicture: NSObject, AVPictureInPictureControllerDelegate {
         public private(set) var _pipController: AVPictureInPictureController?
-        private var _onPictureInPictureEnter: (() -> Void)?
-        private var _onPictureInPictureExit: (() -> Void)?
-        private var _onRestoreUserInterfaceForPictureInPictureStop: (() -> Void)?
+        private weak var handlers: RCTPlayerObserverHandler?
         private var _restoreUserInterfaceForPIPStopCompletionHandler: ((Bool) -> Void)?
-        private var _isPictureInPictureActive: Bool {
-            return _pipController?.isPictureInPictureActive ?? false
-        }
-        private var _isProgrammaticExit: Bool = false  // Track programmatic exits
+        private enum ExitRequest { case returningToApp, stopRequested }
+        private var exitRequest: ExitRequest?
 
-        init(
-            _ onPictureInPictureEnter: (() -> Void)? = nil,
-            _ onPictureInPictureExit: (() -> Void)? = nil,
-            _ onRestoreUserInterfaceForPictureInPictureStop: (() -> Void)? = nil
-        ) {
-            _onPictureInPictureEnter = onPictureInPictureEnter
-            _onPictureInPictureExit = onPictureInPictureExit
-            _onRestoreUserInterfaceForPictureInPictureStop = onRestoreUserInterfaceForPictureInPictureStop
+        private enum Phase { case idle, starting, active, stopping }
+        private var phase: Phase = .idle
+        var isStartingOrShowingPictureInPicture: Bool { phase != .idle }
+        var isClosingPictureInPicture: Bool { phase == .stopping && exitRequest == nil }
+
+        init(handlers: RCTPlayerObserverHandler) {
+            self.handlers = handlers
         }
 
-        func pictureInPictureControllerDidStartPictureInPicture(_: AVPictureInPictureController) {
-            guard let _onPictureInPictureEnter else { return }
-            _onPictureInPictureEnter()
+        func pictureInPictureControllerWillStartPictureInPicture(_ controller: AVPictureInPictureController) {
+            guard _pipController === controller, phase == .idle else { return }
+            phase = .starting
+            handlers?.handlePictureInPictureWillStart()
         }
 
-        func pictureInPictureControllerDidStopPictureInPicture(_: AVPictureInPictureController) {
-            guard let _onPictureInPictureExit else { return }
-            
-            // Pass whether this was a programmatic exit
-            _onPictureInPictureExit()
-            
-            // Reset the flag
-            _isProgrammaticExit = false
+        func pictureInPictureController(_ controller: AVPictureInPictureController, failedToStartPictureInPictureWithError _: Error) {
+            guard _pipController === controller, phase == .starting else { return }
+            phase = .idle
+            handlers?.handlePictureInPictureCancellation(wasActive: false)
+        }
+
+        func pictureInPictureControllerDidStartPictureInPicture(_ controller: AVPictureInPictureController) {
+            guard _pipController === controller, phase == .starting || phase == .idle else { return }
+            phase = .active
+            handlers?.handlePictureInPictureEnter()
+        }
+
+        func pictureInPictureControllerWillStopPictureInPicture(_ controller: AVPictureInPictureController) {
+            guard _pipController === controller, phase == .active else { return }
+            // A foreground request after the user closed PiP must not
+            // reclassify the stop already in progress as programmatic.
+            phase = .stopping
+        }
+
+        func pictureInPictureControllerDidStopPictureInPicture(_ controller: AVPictureInPictureController) {
+            guard _pipController === controller, phase != .idle else { return }
+            let wasActive = phase == .active || phase == .stopping
+            phase = .idle
+            if wasActive {
+                handlers?.handlePictureInPictureExit()
+            } else {
+                handlers?.handlePictureInPictureCancellation(wasActive: false)
+            }
+            exitRequest = nil
         }
 
         func pictureInPictureController(
-            _: AVPictureInPictureController,
+            _ controller: AVPictureInPictureController,
             restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
         ) {
-            guard let _onRestoreUserInterfaceForPictureInPictureStop else { return }
-
-            _onRestoreUserInterfaceForPictureInPictureStop()
-
+            guard _pipController === controller, let handlers else {
+                completionHandler(false)
+                return
+            }
             _restoreUserInterfaceForPIPStopCompletionHandler = completionHandler
+            handlers.handleRestoreUserInterfaceForPictureInPictureStop()
         }
 
         func setRestoreUserInterfaceForPIPStopCompletionHandler(_ restore: Bool) {
             guard let _restoreUserInterfaceForPIPStopCompletionHandler else { return }
-            _restoreUserInterfaceForPIPStopCompletionHandler(restore)
             self._restoreUserInterfaceForPIPStopCompletionHandler = nil
+            _restoreUserInterfaceForPIPStopCompletionHandler(restore)
         }
 
-        func setupPipController(_ playerLayer: AVPlayerLayer?) {
-            guard let playerLayer else { return }
-            if !AVPictureInPictureController.isPictureInPictureSupported() { return }
+        func setupPipController(_ playerLayer: AVPlayerLayer?, automaticallyFromInline: Bool = false) {
+            guard let playerLayer, _pipController?.playerLayer !== playerLayer,
+                AVPictureInPictureController.isPictureInPictureSupported() else { return }
+            deinitPipController()
             _pipController = AVPictureInPictureController(playerLayer: playerLayer)
-            if #available(iOS 14.2, *) {
-                _pipController?.canStartPictureInPictureAutomaticallyFromInline = true
-            }
+            setAutomaticEntry(automaticallyFromInline)
             _pipController?.delegate = self
         }
 
-        func deinitPipController() {
+        func setAutomaticEntry(_ enabled: Bool) {
+            if #available(iOS 14.2, *) {
+                _pipController?.canStartPictureInPictureAutomaticallyFromInline = enabled
+            }
+        }
+
+        private func detachController() {
+            _pipController?.delegate = nil
             _pipController = nil
+            phase = .idle
+            setRestoreUserInterfaceForPIPStopCompletionHandler(false)
+        }
+
+        func deinitPipController() {
+            let heldPlayback = isStartingOrShowingPictureInPicture
+            let wasActive = phase == .active || phase == .stopping
+            detachController()
+            exitRequest = nil
+            if heldPlayback { handlers?.handlePictureInPictureCancellation(wasActive: wasActive) }
         }
 
         func enterPictureInPicture() {
-            guard let _pipController else { return }
-            if !_isPictureInPictureActive {
-                _pipController.startPictureInPicture()
+            guard let controller = _pipController, phase == .idle, !controller.isPictureInPictureActive else { return }
+            if controller.isPictureInPicturePossible {
+                pictureInPictureControllerWillStartPictureInPicture(controller)
             }
+            controller.startPictureInPicture()
+        }
+
+        func pictureInPictureWillEnterForeground() {
+            // AVKit may stop before activation. A previous willStop still belongs to X.
+            if phase == .active && exitRequest == nil { exitRequest = .returningToApp }
+        }
+
+        func pictureInPictureDidEnterBackground() {
+            if phase != .stopping && exitRequest == .returningToApp { exitRequest = nil }
         }
 
         func exitPictureInPicture() {
-            guard let _pipController else { return }
-            if _isPictureInPictureActive {
-                _isProgrammaticExit = true  // Mark as programmatic exit
-                let state = UIApplication.shared.applicationState
-                if state == .background || state == .inactive {
-                    deinitPipController()
-                    _onPictureInPictureExit?()
-                    _onRestoreUserInterfaceForPictureInPictureStop?()
-                    _isProgrammaticExit = false
-                } else {
-                    _pipController.stopPictureInPicture()
-                }
-            }
+            guard let controller = _pipController, phase != .stopping, exitRequest != .stopRequested,
+                phase == .active || controller.isPictureInPictureActive else { return }
+            exitRequest = .stopRequested
+            // Keep AVKit's controller alive until didStop. Dismissing its
+            // renderer asynchronously can otherwise pause a freshly resumed ad.
+            controller.stopPictureInPicture()
         }
-        
+
         func isProgrammaticExit() -> Bool {
-            return _isProgrammaticExit
+            return exitRequest != nil
         }
     }
 #else
     class RCTPictureInPicture: NSObject {
         public let _pipController: NSObject? = nil
+        var isStartingOrShowingPictureInPicture: Bool { false }
+        var isClosingPictureInPicture: Bool { false }
 
         func setRestoreUserInterfaceForPIPStopCompletionHandler(_: Bool) {}
-        func setupPipController(_: AVPlayerLayer?) {}
+        func setupPipController(_: AVPlayerLayer?, automaticallyFromInline _: Bool = false) {}
+        func setAutomaticEntry(_: Bool) {}
         func deinitPipController() {}
         func enterPictureInPicture() {}
+        func pictureInPictureWillEnterForeground() {}
+        func pictureInPictureDidEnterBackground() {}
         func exitPictureInPicture() {}
         func isProgrammaticExit() -> Bool { return false }
     }

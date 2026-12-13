@@ -452,6 +452,20 @@ export interface ReactVideoProps extends ReactVideoEvents, ViewProps {
    */
   paused?: boolean;
   /**
+   * iOS: mirror an explicit Play/Pause with the same monotonic ID used by
+   * `applyPlaybackIntent` and set `isCommand` to true. Use false for declarative
+   * state, with `isRestoration` for a replacement view that must not attempt to
+   * reactivate an interrupted audio session.
+   */
+  playbackIntent?: Readonly<{
+    paused: boolean;
+    commandId: number;
+    isCommand: boolean;
+    isRestoration?: boolean;
+  }>;
+  /** iOS: temporarily hold playback during source restoration without changing play intent. */
+  playbackHeldForLoading?: boolean;
+  /**
    * Automatically enter Picture-in-Picture when the user leaves the app
    * (home swipe / app switch) while playing. iOS 14.2+ / Android 12+.
    */

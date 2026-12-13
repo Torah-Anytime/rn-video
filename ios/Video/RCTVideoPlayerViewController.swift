@@ -65,8 +65,17 @@ class RCTVideoPlayerViewController: AVPlayerViewController, UIGestureRecognizerD
         }
     }
 
+    private var waitingForInteractiveDismissal = false
+    var isInteractiveDismissal: Bool {
+        transitionCoordinator?.initiallyInteractive == true || transitionCoordinator?.isInteractive == true
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        if waitingForInteractiveDismissal {
+            waitingForInteractiveDismissal = false
+            rctDelegate?.videoPlayerViewControllerCancelledDismissal()
+        }
         configureGestureRecognizers()
     }
 
@@ -101,11 +110,28 @@ class RCTVideoPlayerViewController: AVPlayerViewController, UIGestureRecognizerD
         processView(self.view)
     }
 
+    override func viewWillDisappear(_ animated: Bool) {
+        if isBeingDismissed {
+            rctDelegate?.prepareForFullscreenDismissal(self)
+            // Detach before AVKit tears down its renderer. A cancellable swipe
+            // sends WillDismiss to JS only once the controller has disappeared.
+            waitingForInteractiveDismissal = isInteractiveDismissal
+            if !waitingForInteractiveDismissal {
+                rctDelegate?.videoPlayerViewControllerWillDismiss(playerViewController: self)
+            }
+        }
+        super.viewWillDisappear(animated)
+    }
+
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-
-        rctDelegate?.videoPlayerViewControllerWillDismiss(playerViewController: self)
-        rctDelegate?.videoPlayerViewControllerDidDismiss(playerViewController: self)
+        if isBeingDismissed {
+            if waitingForInteractiveDismissal {
+                waitingForInteractiveDismissal = false
+                rctDelegate?.videoPlayerViewControllerWillDismiss(playerViewController: self)
+            }
+            rctDelegate?.videoPlayerViewControllerDidDismiss(playerViewController: self)
+        }
     }
 
     #if !os(tvOS)

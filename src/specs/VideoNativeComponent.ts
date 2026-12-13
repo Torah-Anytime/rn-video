@@ -342,6 +342,14 @@ export interface VideoNativeProps extends ViewProps {
   selectedAudioTrack?: SelectedAudioTrack;
   selectedVideoTrack?: SelectedVideoTrack; // android
   paused?: boolean;
+  playbackIntent?: Readonly<{
+    paused: boolean;
+    commandId: Double;
+    isCommand: boolean;
+    isRestoration?: boolean;
+  }>;
+  /** iOS: temporarily hold playback during source restoration without changing play intent. */
+  playbackHeldForLoading?: boolean;
   muted?: boolean;
   controls?: boolean;
   filter?: WithDefault<string, ''>;

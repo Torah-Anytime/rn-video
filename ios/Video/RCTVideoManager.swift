@@ -54,7 +54,18 @@ class RCTVideoManager: RCTViewManager {
     @objc(setPlayerPauseStateCmd:paused:)
     func setPlayerPauseStateCmd(_ reactTag: NSNumber, paused: Bool) {
         performOnVideoView(withReactTag: reactTag, callback: { videoView in
-            videoView?.setPaused(paused)
+            if paused {
+                videoView?.pauseFromCommand()
+            } else {
+                videoView?.resumeFromCommand()
+            }
+        })
+    }
+
+    @objc(setPlaybackIntentCmd:paused:commandId:)
+    func setPlaybackIntentCmd(_ reactTag: NSNumber, paused: Bool, commandId: NSNumber) {
+        performOnVideoView(withReactTag: reactTag, callback: { videoView in
+            videoView?.applyPlaybackIntent(paused, commandId: commandId.doubleValue)
         })
     }
 
@@ -69,6 +80,13 @@ class RCTVideoManager: RCTViewManager {
     func setFullScreenCmd(_ reactTag: NSNumber, fullScreen: Bool) {
         performOnVideoView(withReactTag: reactTag, callback: { videoView in
             videoView?.setFullscreen(fullScreen)
+        })
+    }
+
+    @objc(restorePictureInPictureUICmd:restored:)
+    func restorePictureInPictureUICmd(_ reactTag: NSNumber, restored: Bool) {
+        performOnVideoView(withReactTag: reactTag, callback: { videoView in
+            videoView?.setRestoreUserInterfaceForPIPStopCompletionHandler(restored)
         })
     }
 

@@ -28,8 +28,11 @@ protocol RCTPlayerObserverHandler: RCTPlayerObserverHandlerObjc {
     func handleViewControllerOverlayViewFrameChange(overlayView: UIView, change: NSKeyValueObservedChange<CGRect>)
     func handleTracksChange(playerItem: AVPlayerItem, change: NSKeyValueObservedChange<[AVPlayerItemTrack]>)
     func handleLegibleOutput(strings: [NSAttributedString])
+    func handlePictureInPictureWillStart()
     func handlePictureInPictureEnter()
     func handlePictureInPictureExit()
+    func handlePlayerViewControllerPiPExit(returningToApp: Bool)
+    func handlePictureInPictureCancellation(wasActive: Bool)
     func handleRestoreUserInterfaceForPictureInPictureStop()
 }
 
@@ -75,9 +78,16 @@ class RCTPlayerObserver: NSObject, AVPlayerItemMetadataOutputPushDelegate, AVPla
 
     var playerViewController: AVPlayerViewController? {
         willSet {
+            if newValue !== playerViewController { fullscreenExitHolds.removeAll() }
             removePlayerViewControllerObservers()
         }
         didSet {
+            if let oldValue, oldValue !== playerViewController, pictureInPictureController === oldValue {
+                let wasActive = pictureInPictureStarted
+                clearPictureInPictureSession()
+                setRestoreUserInterfaceForPIPStopCompletionHandler(false)
+                _handlers?.handlePictureInPictureCancellation(wasActive: wasActive)
+            }
             if playerViewController != nil {
                 addPlayerViewControllerObservers()
             }
@@ -299,41 +309,115 @@ class RCTPlayerObserver: NSObject, AVPlayerItemMetadataOutputPushDelegate, AVPla
         }
     }
 
-    func playerViewControllerDidStartPictureInPicture(_: AVPlayerViewController) {
-        guard let _handlers else { return }
+    private weak var pictureInPictureController: AVPlayerViewController?
 
-        _handlers.handlePictureInPictureEnter()
+    private var pictureInPictureStarted = false
+    private var pictureInPictureStopping = false
+    private var foregroundedWithPictureInPicture = false
+    private var restorationRequested = false
+    private var returningToApp: Bool { foregroundedWithPictureInPicture && restorationRequested }
+    var isStartingOrShowingPictureInPicture: Bool { pictureInPictureController != nil }
+    var isClosingPictureInPicture: Bool { pictureInPictureStopping && !returningToApp }
+
+    func pictureInPictureWillEnterForeground() {
+        if isStartingOrShowingPictureInPicture && !pictureInPictureStopping { foregroundedWithPictureInPicture = true }
     }
 
-    func playerViewControllerDidStopPictureInPicture(_: AVPlayerViewController) {
-        guard let _handlers else { return }
+    func pictureInPictureDidEnterBackground() {
+        if !pictureInPictureStopping {
+            foregroundedWithPictureInPicture = false
+            restorationRequested = false
+        }
+    }
 
-        _handlers.handlePictureInPictureExit()
+    private func clearPictureInPictureSession() {
+        pictureInPictureController = nil
+        pictureInPictureStarted = false
+        pictureInPictureStopping = false
+        foregroundedWithPictureInPicture = false
+        restorationRequested = false
+    }
+
+    func playerViewControllerWillStartPictureInPicture(_ controller: AVPlayerViewController) {
+        guard playerViewController === controller, pictureInPictureController !== controller else { return }
+        pictureInPictureController = controller
+        _handlers?.handlePictureInPictureWillStart()
+    }
+
+    func playerViewController(_ controller: AVPlayerViewController, failedToStartPictureInPictureWithError _: Error) {
+        guard playerViewController === controller, !pictureInPictureStarted else { return }
+        clearPictureInPictureSession()
+        _handlers?.handlePictureInPictureCancellation(wasActive: false)
+    }
+
+    private var fullscreenExitHolds: Set<UUID> = []
+
+    func restorePlayerViewController() {
+        guard fullscreenExitHolds.isEmpty else { return }
+        playerViewController?.player = player
+    }
+
+    func detachPlayerForFullscreenExit(_ controller: AVPlayerViewController) -> (() -> Void)? {
+        // AVKit pauses an attached player during teardown. Detach the renderer
+        // so dismissal never has to recreate playback from an earlier rate.
+        guard playerViewController === controller, pictureInPictureController !== controller else { return nil }
+        let hold = UUID()
+        fullscreenExitHolds.insert(hold)
+        controller.player = nil
+        return { [weak self, weak controller] in
+            guard let self, let controller, self.playerViewController === controller,
+                self.fullscreenExitHolds.remove(hold) != nil else { return }
+            self.restorePlayerViewController()
+        }
+    }
+
+    func playerViewControllerDidStartPictureInPicture(_ controller: AVPlayerViewController) {
+        guard pictureInPictureController === controller, !pictureInPictureStarted else { return }
+        pictureInPictureStarted = true
+        _handlers?.handlePictureInPictureEnter()
+    }
+
+    func playerViewControllerWillStopPictureInPicture(_ controller: AVPlayerViewController) {
+        guard pictureInPictureController === controller else { return }
+        // A foreground notification after X belongs to the next transition.
+        pictureInPictureStopping = true
+    }
+
+    func playerViewControllerDidStopPictureInPicture(_ controller: AVPlayerViewController) {
+        guard pictureInPictureController === controller else { return }
+        let started = pictureInPictureStarted
+        let restored = returningToApp
+        clearPictureInPictureSession()
+        if started {
+            _handlers?.handlePlayerViewControllerPiPExit(returningToApp: restored)
+        } else {
+            _handlers?.handlePictureInPictureCancellation(wasActive: false)
+        }
     }
 
     func playerViewController(
-        _: AVPlayerViewController,
+        _ controller: AVPlayerViewController,
         restoreUserInterfaceForPictureInPictureStopWithCompletionHandler completionHandler: @escaping (Bool) -> Void
     ) {
-        guard let _handlers else { return }
+        guard controller === playerViewController, let _handlers else {
+            completionHandler(false)
+            return
+        }
 
-        _handlers.handleRestoreUserInterfaceForPictureInPictureStop()
-
+        // PiP can remain over an active app. A later X does not request its UI.
+        if pictureInPictureController === controller && !pictureInPictureStopping { restorationRequested = true }
         _restoreUserInterfaceForPIPStopCompletionHandler = completionHandler
+        _handlers.handleRestoreUserInterfaceForPictureInPictureStop()
     }
 
     #if !os(tvOS)
         func playerViewController(
-            _: AVPlayerViewController,
+            _ controller: AVPlayerViewController,
             willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
         ) {
-            // iOS automatically pauses videos after exiting fullscreen,
-            // but it's better if we resume playback
-            let wasPlaying = player?.timeControlStatus == .playing
-
-            coordinator.animate(alongsideTransition: nil) { [weak self] context in
-                guard let self, !context.isCancelled, wasPlaying else { return }
-                self.player?.play()
+            guard let restore = detachPlayerForFullscreenExit(controller) else { return }
+            if !coordinator.animate(alongsideTransition: nil, completion: { _ in restore() }) {
+                restore()
             }
         }
     #endif
@@ -341,7 +425,7 @@ class RCTPlayerObserver: NSObject, AVPlayerItemMetadataOutputPushDelegate, AVPla
     func setRestoreUserInterfaceForPIPStopCompletionHandler(_ restore: Bool) {
         guard let _restoreUserInterfaceForPIPStopCompletionHandler else { return }
 
-        _restoreUserInterfaceForPIPStopCompletionHandler(restore)
         self._restoreUserInterfaceForPIPStopCompletionHandler = nil
+        _restoreUserInterfaceForPIPStopCompletionHandler(restore)
     }
 }

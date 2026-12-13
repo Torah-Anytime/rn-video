@@ -44,7 +44,9 @@ import {
   getReactTag,
   resolveAssetSourceForVideo,
 } from './utils';
-import NativeVideoManager from './specs/NativeVideoManager';
+import NativeVideoManager, {
+  supportsPlaybackIntent,
+} from './specs/NativeVideoManager';
 import {ViewType, CmcdMode, VideoRef} from './types';
 import type {
   OnLoadData,
@@ -400,6 +402,25 @@ const Video = forwardRef<VideoRef, ReactVideoProps>(
       );
     }, []);
 
+    const applyPlaybackIntent = useCallback(
+      (paused: boolean, commandId: number) => {
+        if (
+          !supportsPlaybackIntent() ||
+          !nativeRef.current ||
+          !NativeVideoManager?.setPlaybackIntentCmd
+        ) {
+          return false;
+        }
+        NativeVideoManager.setPlaybackIntentCmd(
+          getReactTag(nativeRef),
+          paused,
+          commandId,
+        );
+        return true;
+      },
+      [],
+    );
+
     const setVolume = useCallback((volume: number) => {
       return NativeVideoManager.setVolumeCmd(getReactTag(nativeRef), volume);
     }, []);
@@ -491,9 +512,18 @@ const Video = forwardRef<VideoRef, ReactVideoProps>(
 
     const restoreUserInterfaceForPictureInPictureStopCompleted = useCallback(
       (restored: boolean) => {
-        setRestoreUserInterfaceForPIPStopCompletionHandler(restored);
+        if (NativeVideoManager.restorePictureInPictureUICmd) {
+          NativeVideoManager.restorePictureInPictureUICmd(
+            getReactTag(nativeRef),
+            restored,
+          );
+        } else {
+          // Older binaries expose only a BOOL prop. Clearing it would send
+          // false to native and could complete a pending restoration.
+          setRestoreUserInterfaceForPIPStopCompletionHandler(restored);
+        }
       },
-      [setRestoreUserInterfaceForPIPStopCompletionHandler],
+      [],
     );
 
     const onVideoLoadStart = useCallback(
@@ -727,6 +757,7 @@ const Video = forwardRef<VideoRef, ReactVideoProps>(
         save,
         pause,
         resume,
+        applyPlaybackIntent,
         restoreUserInterfaceForPictureInPictureStopCompleted,
         setVolume,
         getCurrentPosition,
@@ -743,6 +774,7 @@ const Video = forwardRef<VideoRef, ReactVideoProps>(
         save,
         pause,
         resume,
+        applyPlaybackIntent,
         restoreUserInterfaceForPictureInPictureStopCompleted,
         setVolume,
         getCurrentPosition,

@@ -5,13 +5,15 @@ class AudioSessionManager {
     static let shared = AudioSessionManager()
 
     private var videoViews = NSHashTable<RCTVideo>.weakObjects()
-    private var isAudioSessionActive = false
+    private(set) var isAudioSessionActive = false
+    private var interrupted = false
     private var remoteControlEventsActive = false
 
-    private var isAudioSessionManagementDisabled: Bool {
-        return videoViews.allObjects.contains { view in
-            return view._disableAudioSessionManagement == true
-        }
+    // AVAudioSession is process-wide. Any registered host-managed view takes
+    // precedence over automatic management by the other views.
+    private var canManageAudioSession: Bool {
+        let views = videoViews.allObjects
+        return !views.isEmpty && !views.contains { $0._disableAudioSessionManagement }
     }
 
     private init() {
@@ -38,13 +40,17 @@ class AudioSessionManager {
 
     // MARK: - Public API
 
+    func managesAudioSession(for view: RCTVideo) -> Bool {
+        videoViews.contains(view) && canManageAudioSession
+    }
+
     func registerView(view: RCTVideo) {
         if videoViews.contains(view) {
             return
         }
 
         videoViews.add(view)
-        updateAudioSessionConfiguration()
+        managementPreferenceChanged(view: view)
     }
 
     func unregisterView(view: RCTVideo) {
@@ -53,19 +59,29 @@ class AudioSessionManager {
         }
 
         videoViews.remove(view)
-        updateAudioSessionConfiguration()
-
-        if videoViews.allObjects.isEmpty && !remoteControlEventsActive {
+        if videoViews.allObjects.isEmpty {
             deactivateAudioSession()
+        } else {
+            updateAudioSessionConfiguration()
         }
     }
 
-    func updateAudioSessionConfiguration() {
-        // Activate audio session if needed
-        let isAnyPlayerPlaying = videoViews.allObjects.contains { view in
-            return !view.isMuted() && view._player != nil && view._player?.rate != 0
+    private var isAnyPlayerPlaying: Bool {
+        videoViews.allObjects.contains { view in
+            !view.isMuted() && view._player != nil && view._player?.rate != 0
         }
+    }
 
+    // Remote controls remain registered while paused. Foreground and route
+    // changes must wait for a Play command, permitted resume or new playback.
+    var shouldDeferActivation: Bool {
+        interrupted && !isAnyPlayerPlaying
+    }
+
+    func updateAudioSessionConfiguration() {
+        guard canManageAudioSession else { return }
+        // React registers a view before it delivers the audio-management prop.
+        guard remoteControlEventsActive || videoViews.allObjects.contains(where: { $0._player != nil }) else { return }
         if isAnyPlayerPlaying || remoteControlEventsActive {
             activateAudioSession()
         }
@@ -75,12 +91,8 @@ class AudioSessionManager {
 
     // Handle remote control events from NowPlayingInfoCenterManager
     func setRemoteControlEventsActive(_ active: Bool) {
-        if isAudioSessionManagementDisabled {
-            // AUDIO SESSION MANAGEMENT DISABLED BY USER
-            return
-        }
-
         remoteControlEventsActive = active
+        guard canManageAudioSession else { return }
 
         if active {
             // Force playback category and activate session when remote control events are active
@@ -95,6 +107,17 @@ class AudioSessionManager {
                 // Otherwise reconfigure based on current players
                 updateAudioSessionConfiguration()
             }
+        }
+    }
+
+    func managementPreferenceChanged(view: RCTVideo) {
+        guard videoViews.contains(view) else { return }
+        if !canManageAudioSession {
+            // The host inherits the current session. Relinquish our ownership
+            // without deactivating the host's audio when this view is removed.
+            isAudioSessionActive = false
+        } else {
+            updateAudioSessionConfiguration()
         }
     }
 
@@ -140,11 +163,6 @@ class AudioSessionManager {
         }
 
         let canAllowMixing = !anyPlayerShowNotificationControls && !anyPlayerNeedsBackgroundPlayback
-
-        if isAudioSessionManagementDisabled {
-            // AUDIO SESSION MANAGEMENT DISABLED BY USER
-            return
-        }
 
         if canAllowMixing {
             let shouldEnableMixing = videoViews.allObjects.contains { view in
@@ -263,16 +281,22 @@ class AudioSessionManager {
         return .playback
     }
 
-    private func activateAudioSession() {
-        if isAudioSessionActive {
-            return
-        }
+    @discardableResult
+    func activateAudioSession(force: Bool = false) -> Bool {
+        guard canManageAudioSession else { return false }
+        // An interruption deactivates the session independently of our cache.
+        if isAudioSessionActive && !force { return true }
+        guard force || !shouldDeferActivation else { return false }
 
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             isAudioSessionActive = true
+            interrupted = false
+            return true
         } catch {
+            isAudioSessionActive = false
             print("Failed to activate audio session: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -304,8 +328,9 @@ class AudioSessionManager {
 
         switch type {
         case .began:
-            // Audio session interrupted, nothing to do as players will pause automatically
-            break
+            // The system deactivates the session independently of our cache.
+            isAudioSessionActive = false
+            interrupted = true
 
         case .ended:
             // Interruption ended, check if we should resume audio session
@@ -343,6 +368,7 @@ class AudioSessionManager {
     }
     
     private func handleBluetoothDisconnection() {
+        guard canManageAudioSession else { return }
         // Force audio session reset by deactivating and reactivating
         if isAudioSessionActive {
             do {

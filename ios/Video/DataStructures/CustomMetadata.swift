@@ -26,6 +26,6 @@ public struct CustomMetadata {
         artist = json["artist"] as? String ?? ""
         description = json["description"] as? String ?? ""
         imageUri = json["imageUri"] as? String ?? ""
-        autoPlay = json["autoPlay"] as? Bool ?? false
+        autoPlay = json["autoPlay"] as? Bool ?? json["autoplay"] as? Bool ?? false
     }
 }

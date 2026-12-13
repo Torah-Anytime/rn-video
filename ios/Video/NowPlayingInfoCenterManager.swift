@@ -6,8 +6,12 @@ class NowPlayingInfoCenterManager {
     
     // MARK: - Properties
     private weak var currentPlayer: AVPlayer?
-    private var players = NSHashTable<AVPlayer>.weakObjects()
-    private weak var currentVideoView: RCTVideo?
+    private let playerViews = NSMapTable<AVPlayer, RCTVideo>.weakToWeakObjects()
+    private var currentVideoView: RCTVideo? {
+        guard let player = currentPlayer, let view = playerViews.object(forKey: player),
+            view._player === player else { return nil }
+        return view
+    }
     
     private var observers: [Int: NSKeyValueObservation] = [:]
     private var playbackObserver: Any?
@@ -18,7 +22,6 @@ class NowPlayingInfoCenterManager {
     
     // Debouncing properties
     private var lastUpdateTime: CFTimeInterval = 0
-    private var lastRegistrationTime: CFTimeInterval = 0
     private var updateTimer: Timer?
     
     // Artwork cache
@@ -49,60 +52,39 @@ class NowPlayingInfoCenterManager {
     }
     
     // MARK: - Player Management
-    func registerPlayer(player: AVPlayer, videoView: RCTVideo? = nil) {
-        let currentTime = CACurrentMediaTime()
-        let isQueueTransition = videoView?._isQueueMode == true && currentPlayer == player
-        let debounceTime: CFTimeInterval = isQueueTransition ? 0.3 : (videoView?._isQueueMode == true ? 1.0 : 0.3)
-        
-        // Skip registration if too frequent
-        if currentTime - lastRegistrationTime < debounceTime {
-            // Update video view reference for metadata updates even if registration is skipped
-            if currentVideoView !== videoView {
-                currentVideoView = videoView
-                debouncedUpdateNowPlayingInfo()
-            }
-            return
+    func registerPlayer(player: AVPlayer, videoView: RCTVideo) {
+        // Debounce metadata refreshes only. Every registered player needs its
+        // own view when a rate change makes it the remote command target.
+        let isNew = playerViews.object(forKey: player) == nil
+        playerViews.setObject(videoView, forKey: player)
+        if isNew {
+            enableRemoteControlEvents()
+            setupPlayerObserver(player)
         }
-        
-        lastRegistrationTime = currentTime
-        let videoViewChanged = currentVideoView !== videoView
-        currentVideoView = videoView
-        
-        // Handle same player with metadata changes
-        if currentPlayer == player && players.contains(player) {
-            if videoViewChanged || isQueueTransition {
-                debouncedUpdateNowPlayingInfo()
-            }
-            return
-        }
-        
-        // Full registration for new players
-        enableRemoteControlEvents()
-        setupPlayerObserver(player)
-        players.add(player)
-        
-        if currentPlayer == nil || player.rate > 0 {
-            setCurrentPlayer(player: player, videoView: videoView)
+
+        if currentPlayer === player {
+            debouncedUpdateNowPlayingInfo()
+        } else if currentPlayer == nil || player.rate > 0 {
+            setCurrentPlayer(player: player)
         }
     }
-    
+
     func removePlayer(player: AVPlayer) {
-        guard players.contains(player) else { return }
-        
         removePlayerObserver(player)
-        players.remove(player)
-        
-        if currentPlayer == player {
+        playerViews.removeObject(forKey: player)
+
+        if currentPlayer === player {
+            removePlaybackObserver()
             currentPlayer = nil
-            currentVideoView = nil
+            findNewCurrentPlayer()
             debouncedUpdateNowPlayingInfo()
         }
-        
-        if players.allObjects.isEmpty {
+
+        if playerViews.count == 0 {
             cleanup()
         }
     }
-    
+
     // MARK: - Cleanup
     public func cleanup() {
         // Clean up in proper order to prevent crashes
@@ -111,7 +93,6 @@ class NowPlayingInfoCenterManager {
         cleanupPlayersAndObservers()
         clearNowPlayingInfo()
         receivingRemoteControlEvents = false
-        currentVideoView = nil
         currentPlayer = nil
     }
     
@@ -123,27 +104,18 @@ class NowPlayingInfoCenterManager {
     }
     
     private func cleanupPlayersAndObservers() {
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            
-            self.observers.removeAll()
-            self.players.removeAllObjects()
-            
-            if let playbackObserver = self.playbackObserver {
-                self.currentPlayer?.removeTimeObserver(playbackObserver)
-                self.playbackObserver = nil
-            }
-        }
+        removePlaybackObserver()
+        observers.removeAll()
+        playerViews.removeAllObjects()
     }
-    
+
     // MARK: - Private Player Management
-    private func setCurrentPlayer(player: AVPlayer, videoView: RCTVideo? = nil) {
-        guard player != currentPlayer || currentVideoView !== videoView else { return }
-        
+    private func setCurrentPlayer(player: AVPlayer) {
+        guard player !== currentPlayer else { return }
+
         removePlaybackObserver()
         currentPlayer = player
-        currentVideoView = videoView
-        
+
         registerCommandTargets()
         debouncedUpdateNowPlayingInfo()
         setupPlaybackObserver(player)
@@ -188,13 +160,15 @@ class NowPlayingInfoCenterManager {
     private func registerCommandTargets() {
         invalidateCommandTargets()
         
-        let commands = [
-            (remoteCommandCenter.playCommand, createPlayTarget()),
-            (remoteCommandCenter.pauseCommand, createPauseTarget()),
+        let commands: [(MPRemoteCommand, (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus)] = [
+            (remoteCommandCenter.playCommand, { [weak self] _ in self?.playFromRemote() ?? .commandFailed }),
+            (remoteCommandCenter.pauseCommand, { [weak self] _ in self?.pauseFromRemote() ?? .commandFailed }),
             (remoteCommandCenter.previousTrackCommand, createPreviousTrackTarget()),
             (remoteCommandCenter.nextTrackCommand, createNextTrackTarget()),
             (remoteCommandCenter.changePlaybackPositionCommand, createPlaybackPositionTarget()),
-            (remoteCommandCenter.togglePlayPauseCommand, createTogglePlayPauseTarget())
+            (remoteCommandCenter.togglePlayPauseCommand, { [weak self] _ in
+                self?.toggleFromRemote() ?? .commandFailed
+            })
         ]
         
         commandTargets = commands.map { command, target in
@@ -217,8 +191,8 @@ class NowPlayingInfoCenterManager {
         let commands = [
             remoteCommandCenter.playCommand,
             remoteCommandCenter.pauseCommand,
-            remoteCommandCenter.nextTrackCommand,
             remoteCommandCenter.previousTrackCommand,
+            remoteCommandCenter.nextTrackCommand,
             remoteCommandCenter.changePlaybackPositionCommand,
             remoteCommandCenter.togglePlayPauseCommand
         ]
@@ -234,39 +208,24 @@ class NowPlayingInfoCenterManager {
     }
     
     // MARK: - Command Target Factories
-    private func createPlayTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let self = self, let player = self.currentPlayer, player.rate == 0 else {
-                return .commandFailed
-            }
-
-            // Preserve playback rate when resuming from remote controls
-            let rate = self.currentVideoView?.getRate() ?? 1.0
-            if #available(iOS 10.0, *), rate != 1.0 {
-                player.playImmediately(atRate: rate)
-            } else {
-                player.play()
-                if rate != 1.0 {
-                    player.rate = rate
-                }
-            }
-
-            self.updateNowPlayingInfo()
-            return .success
-        }
+    func playFromRemote() -> MPRemoteCommandHandlerStatus {
+        guard let view = currentVideoView, !view.isPlayingForRemoteCommands,
+            view.resumeFromCommand() else { return .commandFailed }
+        updateNowPlayingInfo()
+        return .success
     }
-    
-    private func createPauseTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let player = self?.currentPlayer, player.rate != 0 else {
-                return .commandFailed
-            }
-            player.pause()
-            self?.updateNowPlayingInfo()
-            return .success
-        }
+
+    func pauseFromRemote() -> MPRemoteCommandHandlerStatus {
+        guard let view = currentVideoView, view.pauseFromCommand() else { return .commandFailed }
+        updateNowPlayingInfo()
+        return .success
     }
-    
+
+    func toggleFromRemote() -> MPRemoteCommandHandlerStatus {
+        guard let view = currentVideoView else { return .commandFailed }
+        return view.shouldPauseOnRemoteToggle ? pauseFromRemote() : playFromRemote()
+    }
+
     private func createPreviousTrackTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         return { [weak self] _ in
             guard let self = self else { return .commandFailed }
@@ -311,32 +270,6 @@ class NowPlayingInfoCenterManager {
             player.seek(to: time, completionHandler: { _ in
                 self.updateNowPlayingInfo()
             })
-            return .success
-        }
-    }
-    
-    private func createTogglePlayPauseTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let self = self, let player = self.currentPlayer else {
-                return .commandFailed
-            }
-
-            if player.rate == 0 {
-                // Preserve playback rate when resuming from remote controls
-                let rate = self.currentVideoView?.getRate() ?? 1.0
-                if #available(iOS 10.0, *), rate != 1.0 {
-                    player.playImmediately(atRate: rate)
-                } else {
-                    player.play()
-                    if rate != 1.0 {
-                        player.rate = rate
-                    }
-                }
-            } else {
-                player.pause()
-            }
-
-            self.updateNowPlayingInfo()
             return .success
         }
     }
@@ -484,13 +417,13 @@ class NowPlayingInfoCenterManager {
     
     // MARK: - Player Observation
     private func findNewCurrentPlayer() {
-        if let newPlayer = players.allObjects.first(where: { $0.rate != 0 }) {
+        if let newPlayer = playerViews.keyEnumerator().allObjects.compactMap({ $0 as? AVPlayer }).first(where: { $0.rate != 0 }) {
             setCurrentPlayer(player: newPlayer)
         }
     }
     
     private func observePlayerRate(_ player: AVPlayer) -> NSKeyValueObservation {
-        return player.observe(\.rate) { [weak self] observedPlayer, change in
+        return player.observe(\.rate, options: [.new]) { [weak self] observedPlayer, change in
             guard let self = self, let rate = change.newValue else { return }
             
             if rate != 0 && self.currentPlayer != observedPlayer {

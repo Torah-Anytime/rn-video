@@ -28,6 +28,8 @@ export interface VideoRef {
     resume: () => void;
     /** Pause playback directly on the native player. Same caveat as `resume`. */
     pause: () => void;
+    /** iOS: issue the command mirrored by `playbackIntent`. Returns false when unavailable. */
+    applyPlaybackIntent?: (paused: boolean, commandId: number) => boolean;
     /** Enter native fullscreen. Prefer `setFullScreen(true)` in new code. */
     presentFullscreenPlayer: () => void;
     /** Exit native fullscreen. Prefer `setFullScreen(false)` in new code. */
