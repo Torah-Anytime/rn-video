@@ -1287,8 +1287,16 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     // An imperative Play is a retry even when the prop has not changed.
     // Its later Redux echo must not undo a remote Pause or retry a failure.
     func setPausedFromCommand(_ paused: Bool) {
-        // Opposite commands can both arrive before either render. Consume
-        // intervening echoes until the prop catches up to the latest command.
+        // Pause then Play can leave React's prop unchanged. Suppress echoes
+        // in this batch, but don't wait indefinitely for a render React skipped.
+        if !paused && !pausedProp && pendingMirror == true {
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.pendingMirror == false else { return }
+                self.pendingMirror = nil
+                // A Pause that survived the batch is still in effect.
+                if self.pausedProp { self.requestPause(true) }
+            }
+        }
         if paused != pausedProp || pendingMirror != nil { pendingMirror = paused }
         requestPause(paused)
     }
@@ -1374,12 +1382,11 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             seekTime: time.floatValue,
             seekTolerance: tolerance.floatValue
         ) { [weak self, weak player] finished in
-            guard let self, let player, player === self._player, item === player.currentItem,
-                finished else { return }
+            guard let self, let player, player === self._player, item === player.currentItem else { return }
 
             self._playerObserver.addTimeObserverIfNotSet()
-            // Seeking does not pause AVPlayer. Correct drift only if still playing.
-            if self.canPlay, player.rate > 0, player.rate != self._rate {
+            // JS still needs onSeek to release loading if another seek took over.
+            if finished, self.canPlay, player.rate > 0, player.rate != self._rate {
                 player.rate = self._rate
             }
 
@@ -2417,6 +2424,13 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     ) {
         guard player === _player, let item = player.currentItem else { return }
         let status = player.timeControlStatus
+        // AVKit Play bypasses the bridge. The positive rate may arrive while
+        // waiting, before AVPlayer briefly reports .playing at rate zero.
+        if status != .paused, player.rate > 0, !isSetSourceOngoing,
+            permission != .allowed || interruptedItem != nil {
+            guard requestPause(false) else { return }
+            if _rate > 0 && player.rate != _rate { player.rate = _rate }
+        }
         if status == .waitingToPlayAtSpecifiedRate {
             lastActiveItem = item
             waitingItem = item

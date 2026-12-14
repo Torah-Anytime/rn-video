@@ -508,6 +508,21 @@ check("seek respects a newer speed selection") { view in
     view.spy.finishSeek!(true)
     precondition(view.spy.rate == 1.75)
 }
+check("cancelled restoration seek releases loading without restoring speed") { view in
+    view.setPaused(true)
+    view.setRate(1.75)
+    var completions = 0
+    view.onVideoSeek = { _ in completions += 1 }
+    view.setSeek(4, 0)
+    view.spy.finishSeek!(false)
+    precondition(completions == 1 && view.spy.rate == 0)
+}
+check("cancelled seek on a replaced item cannot release the new load") { view in
+    view.onVideoSeek = { _ in preconditionFailure("stale seek reached JS") }
+    view.setSeek(4, 0)
+    view.spy.item = ReadyItem(asset: AVMutableComposition())
+    view.spy.finishSeek!(false)
+}
 check("cancelled seek cannot restart after interruption") { view in
     view.setSeek(4, 0)
     view.interrupt(.began)
@@ -634,6 +649,32 @@ check("remote Pause during queue loading survives readiness") { view in
     view.foreground()
 }
 
+for missingEnd in [false, true] {
+    check("AVKit Play retries activation, missingEnd=\(missingEnd)", expected: [1],
+          expectedEvents: [false, false, true]) { view in
+        view.interrupt(.began)
+        if !missingEnd { view.interrupt(.ended, options: []) }
+        view.canActivate = false
+        view.spy.play()
+        precondition(view.spy.rate == 0 && view.activationAttempts == 1)
+        view.canActivate = true
+        view.spy.play()
+        precondition(view.spy.rate == 1 && view.activationAttempts == 2)
+        view.interrupt(.ended, options: .shouldResume)
+    }
+}
+for sameTurn in [true, false] {
+    check("batched Pause and Play respect a subsequent Pause, sameTurn=\(sameTurn)",
+          expected: [1], expectedEvents: [false, true, false]) { view in
+        view.bridgePause(true)
+        view.bridgePause(false)
+        // React batches both commands and never sends either mirror.
+        if !sameTurn { drainMainQueue() }
+        view.setPaused(true)
+        drainMainQueue()
+        precondition(view.spy.rate == 0)
+    }
+}
 check("late Play render cannot undo a newer imperative Pause", expected: [1.75]) { view in
     view.setPaused(true)
     view.setRate(1.75)
@@ -827,6 +868,12 @@ func checkRealPlayer() throws {
     broadcastInterruption(.began)
     view.setPausedFromCommand(false)
     confirmPlaying()
+    broadcastInterruption(.began)
+    broadcastInterruption(.ended, options: [])
+    let attempts = view.activationAttempts
+    player.play() // AVKit uses the player directly, initially at 1x.
+    confirmPlaying()
+    precondition(view.activationAttempts == attempts + 1)
     view.setSeek(2, 0)
     view.setPausedFromCommand(true)
     broadcastInterruption(.ended, options: .shouldResume)
