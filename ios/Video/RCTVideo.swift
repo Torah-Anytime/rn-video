@@ -30,7 +30,14 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     private var _lastSeekTime: Float = 0.0
     private var _controls = false
     private var _muted = false
+    // Transport requests and observed playback can differ while stopped or buffering.
     private var _paused = false
+    private var pausedProp = false
+    private var pendingMirror: Bool?
+    private weak var lifecyclePausedItem: AVPlayerItem?
+    private weak var waitingItem: AVPlayerItem?
+    private weak var lastActiveItem: AVPlayerItem?
+    private weak var awaitingReady: AVPlayerItem?
     private var _repeat = false
     private var _isPlaying = false
     private var _playbackStalled = false
@@ -62,8 +69,10 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     var _disableAudioSessionManagement: Bool = false
     var _showNotificationControls = false
 
-    private var _audioSessionInterrupted = false
-    private var _wasPlayingBeforeInterruption = false
+    private enum SessionPermission { case allowed, interrupted, requiresPlay }
+    private var permission = SessionPermission.allowed
+    private weak var interruptedItem: AVPlayerItem?
+    private var resumePendingSource = false
 
     private var nowPlayingUpdateTimer: Timer?
     private var isNowPlayingRegistered = false
@@ -189,6 +198,12 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func setupNotificationObservers() {
+        if #available(iOS 15.0, tvOS 15.0, *) {
+            NotificationCenter.default.addObserver(
+                self, selector: #selector(playerRateDidChange),
+                name: AVPlayer.rateDidChangeNotification, object: nil
+            )
+        }
         let notificationObservers = [
             (
                 UIApplication.willResignActiveNotification,
@@ -375,43 +390,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     @objc func _onPictureInPictureExit() {
-        onPictureInPictureStatusChanged?(["isActive": NSNumber(value: false)])
-
-        let appState = UIApplication.shared.applicationState
-        let wasUserInitiated = !(_pip?.isProgrammaticExit() ?? false)
-        
-        // Always restore player to views when exiting PIP
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.restorePlayerToViews()
-            
-            // If user pressed X button, pause playback
-            if wasUserInitiated {
-                self.pausePlayer()
-                self._paused = true
-                self.onVideoPlaybackStateChanged?([
-                    "isPlaying": false,
-                    "isSeeking": false,
-                    "target": self.reactTag as Any,
-                ])
-            }
-            // If programmatic exit and app is active and not paused, resume playback
-            else if appState == .active && !self._paused {
-                self.resumePlayer()
-            }
-        }
-        
-        // Handle background playback case - only if not user-initiated
-        if !wasUserInitiated && _playInBackground && appState == .background {
-            if #available(iOS 10.0, *), _rate != 1.0 {
-                _player?.playImmediately(atRate: _rate)
-            } else {
-                _player?.play()
-                if _rate != 1.0 {
-                    _player?.rate = _rate
-                }
-            }
-        }
+        handlePictureInPictureExit()
     }
 
     func handlePictureInPictureEnter() {
@@ -423,45 +402,16 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         }
     }
 
-    func handlePictureInPictureExit() {
-        onPictureInPictureStatusChanged?(["isActive": NSNumber(value: false)])
+    var isPictureInPictureUserExit: Bool { !(_pip?.isProgrammaticExit() ?? false) }
 
-        let appState = UIApplication.shared.applicationState
-        let wasUserInitiated = !(_pip?.isProgrammaticExit() ?? false)
-        
-        // Always restore player to views when exiting PIP
-        DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
-            self.restorePlayerToViews()
-            
-            // If user pressed X button, pause playback
-            if wasUserInitiated {
-                self.pausePlayer()
-                self._paused = true
-                self.onVideoPlaybackStateChanged?([
-                    "isPlaying": false,
-                    "isSeeking": false,
-                    "target": self.reactTag as Any,
-                ])
-            }
-            // If programmatic exit and app is active and not paused, resume playback
-            else if appState == .active && !self._paused {
-                self.resumePlayer()
-            }
-        }
-        
-        // Handle background playback case - only if not user-initiated
-        if !wasUserInitiated && _playInBackground && appState == .background {
-            if #available(iOS 10.0, *), _rate != 1.0 {
-                _player?.playImmediately(atRate: _rate)
-            } else {
-                _player?.play()
-                if _rate != 1.0 {
-                    _player?.rate = _rate
-                }
-            }
-        }
+    func handlePictureInPictureExit() {
+        // Cancel synchronously so an interruption end cannot beat a user close.
+        if isPictureInPictureUserExit { requestPause(true) }
+        onPictureInPictureStatusChanged?(["isActive": NSNumber(value: false)])
+        // Reattaching the renderer must not issue a Play command.
+        DispatchQueue.main.async { [weak self] in self?.restorePlayerToViews() }
     }
+
     func handleRestoreUserInterfaceForPictureInPictureStop() {
         onRestoreUserInterfaceForPictureInPictureStop?([:])
     }
@@ -519,17 +469,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 "nativeHandled": true,
             ])
 
-            // Don't clear Now Playing info here - wait until new source is ready
-            setSrc(nextSource)
-
-            // Keep the current Now Playing info until new source is ready
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                [weak self] in
-                guard let self = self else { return }
-
-                self._player?.play()
-                self._player?.rate = self._rate
-            }
+            setSource(nextSource, continuingQueue: true)
         } else {
             endQueue()
         }
@@ -554,49 +494,22 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 "nativeHandled": true,
             ])
 
-            if _showNotificationControls {
-                cleanupNowPlaying()
-            }
-
-            setSrc(previousSource)
-
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                [weak self] in
-                guard let self = self else { return }
-
-                self._player?.play()
-                self._player?.rate = self._rate
-
-                if self._showNotificationControls, let player = self._player,
-                    player.currentItem?.status == .readyToPlay
-                {
-                    NowPlayingInfoCenterManager.shared.registerPlayer(
-                        player: player,
-                        videoView: self
-                    )
-                    self.isNowPlayingRegistered = true
-                    NowPlayingInfoCenterManager.shared.updateNowPlayingInfo()
-                }
-            }
+            setSource(previousSource, continuingQueue: true)
         }
     }
 
     private func restartCurrentTrack() {
-        _player?.seek(to: CMTime.zero)
-        _player?.play()
-        _player?.rate = _rate
+        _player?.seek(to: .zero)
     }
 
     private func endQueue() {
-        _isQueueMode = false
-        _currentQueueIndex = 0
-        _videoQueue = []
-        _player?.pause()
-        _player?.rate = 0.0
+        resetQueue()
+        requestPause(true)
     }
 
     private func configureAudioSession() {
-        guard !_disableAudioSessionManagement else { return }
+        guard !_disableAudioSessionManagement, permission == .allowed,
+            !AudioSessionManager.shared.activationDeferred else { return }
 
         let audioSession = AVAudioSession.sharedInstance()
 
@@ -618,7 +531,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func attemptAudioSessionReset(_ audioSession: AVAudioSession) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self] in
+            guard let self, self.canPlay, !AudioSessionManager.shared.activationDeferred else { return }
             do {
                 try audioSession.setActive(
                     false,
@@ -646,6 +560,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             return
         }
 
+        lifecyclePausedItem = _player?.currentItem
         pausePlayer()
     }
 
@@ -656,16 +571,15 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             restorePlayerToViews()
         }
         
-        let isExternalPlaybackActive = getIsExternalPlaybackActive()
+        resumeAfterLifecyclePause()
+    }
 
-        if _playInBackground || _playWhenInactive || !_isPlaying
-            || isExternalPlaybackActive || _audioSessionInterrupted
-        {
-            return
-        }
-
+    private func resumeAfterLifecyclePause() {
+        guard let item = lifecyclePausedItem, item === _player?.currentItem else { return }
+        lifecyclePausedItem = nil
         resumePlayer()
     }
+
     @objc func applicationDidEnterBackground(notification _: NSNotification!) {
         handleBackgroundTransition()
     }
@@ -691,6 +605,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             return
         }
 
+        lifecyclePausedItem = _player?.currentItem
         pausePlayer()
     }
 
@@ -704,14 +619,10 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             && UIApplication.shared.applicationState != .active
         if _paused || isActiveBackgroundPip { return }
 
-        resumePlayer()
+        resumeAfterLifecyclePause()
     }
 
     private func handleBackgroundTransition() {
-        if !_paused && isPictureInPictureActive() {
-            resumePlayer()
-        }
-
         let isExternalPlaybackActive = getIsExternalPlaybackActive()
         if !_playInBackground || isExternalPlaybackActive
             || isPictureInPictureActive()
@@ -725,15 +636,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func handleForegroundTransition() {
-        if _isQueueMode && _playInBackground {
-            configureAudioSession()
-            if !_paused {
-                _player?.play()
-                _player?.rate = _rate
-            }
-            scheduleNowPlayingUpdate()
-        }
-
         applyModifiers()
         restorePlayerToViews()
         scheduleNowPlayingUpdate()
@@ -747,20 +649,26 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         #endif
     }
 
+    private var canPlay: Bool {
+        !_paused && permission == .allowed && interruptedItem == nil &&
+            !isSetSourceOngoing && lifecyclePausedItem == nil && _rate != 0
+    }
+
     private func pausePlayer() {
         _player?.pause()
-        _player?.rate = 0.0
+    }
+
+    func resumeAfterFullscreenExit(item: AVPlayerItem) {
+        if item === _player?.currentItem { resumePlayer() }
     }
 
     private func resumePlayer() {
-        // Use atomic API to resume at correct rate
-        if #available(iOS 10.0, *), _rate != 1.0 {
-            _player?.playImmediately(atRate: _rate)
+        guard canPlay, let player = _player, player.currentItem?.status == .readyToPlay,
+            player.rate == 0 else { return }
+        if _rate != 1 || !_automaticallyWaitsToMinimizeStalling {
+            player.playImmediately(atRate: _rate)
         } else {
-            _player?.play()
-            if _rate != 1.0 {
-                _player?.rate = _rate
-            }
+            player.play()
         }
     }
 
@@ -794,50 +702,64 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             return
         }
 
-        handleInterruption(type: type)
-    }
-
-    private func handleInterruption(type: AVAudioSession.InterruptionType) {
         switch type {
         case .began:
-            handleInterruptionBegan()
+            guard permission == .allowed, _player?.currentItem != nil || isSetSourceOngoing else { return }
+            permission = .interrupted
+            guard !_paused, _rate != 0 else { return }
+            if isSetSourceOngoing {
+                resumePendingSource = true
+            } else if let player = _player, let item = player.currentItem,
+                player.rate != 0 || item === awaitingReady || item === lifecyclePausedItem ||
+                player.timeControlStatus == .waitingToPlayAtSpecifiedRate || legacySystemStop(item) {
+                interruptedItem = item
+            }
+            pausePlayer()
+            if isSetSourceOngoing || awaitingReady != nil {
+                // A start cancelled before AVPlayer starts waiting has no KVO stop.
+                reportPlaybackState(false)
+            }
         case .ended:
-            handleInterruptionEnded()
+            guard permission == .interrupted else { return }
+            permission = .requiresPlay
+            let eligible = resumePendingSource || (interruptedItem != nil && interruptedItem === _player?.currentItem)
+            interruptedItem = nil
+            resumePendingSource = false
+            let options = AVAudioSession.InterruptionOptions(
+                rawValue: userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
+            )
+            guard eligible, !_paused, options.contains(.shouldResume), _rate != 0,
+                reactivateAudioSession() else { return }
+            permission = .allowed
+            handleResume()
+            scheduleNowPlayingUpdate()
         @unknown default:
             break
         }
     }
 
-    private func handleInterruptionBegan() {
-        _audioSessionInterrupted = true
-        _wasPlayingBeforeInterruption = !_paused
-
-        if !_paused {
-            pausePlayer()
-            _paused = true
-            onVideoPlaybackStateChanged?([
-                "isPlaying": false, "isSeeking": false,
-                "target": reactTag as Any,
-            ])
+    // KVO can report zero before .began. Only a system stop, not a PiP
+    // Pause, can make a stopped item eligible. The reason may arrive last.
+    @available(iOS 15.0, tvOS 15.0, *)
+    @objc private func playerRateDidChange(notification: NSNotification) {
+        guard let player = notification.object as? AVPlayer, player === _player,
+            let item = player.currentItem, item === lastActiveItem, player.rate == 0,
+            !_paused, !isSetSourceOngoing, permission != .requiresPlay,
+            let reason = notification.userInfo?[AVPlayer.rateDidChangeReasonKey] else { return }
+        let interrupted = AVPlayer.RateDidChangeReason.audioSessionInterrupted
+        if reason as? AVPlayer.RateDidChangeReason == interrupted || reason as? String == interrupted.rawValue {
+            interruptedItem = item
         }
     }
 
-    private func handleInterruptionEnded() {
-        _audioSessionInterrupted = false
+    private func legacySystemStop(_ item: AVPlayerItem) -> Bool {
+        if #available(iOS 15.0, tvOS 15.0, *) { return false }
+        return item === lastActiveItem && !_controls && _playerViewController == nil &&
+            !isPictureInPictureActive() && !getIsExternalPlaybackActive()
+    }
 
-        if _wasPlayingBeforeInterruption {
-            configureAudioSession()
-            scheduleNowPlayingUpdate()
-
-            _paused = false
-            resumePlayer()
-            onVideoPlaybackStateChanged?([
-                "isPlaying": true, "isSeeking": false,
-                "target": reactTag as Any,
-            ])
-        }
-
-        _wasPlayingBeforeInterruption = false
+    func reactivateAudioSession() -> Bool {
+        _disableAudioSessionManagement || AudioSessionManager.shared.activateAudioSession(force: true)
     }
 
     @objc func handleRotation() {
@@ -869,14 +791,28 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
 
     func applyNextSource() {
         if let nextSource = nextSource {
-            isSetSourceOngoing = false
-            let nextSrc = nextSource
             self.nextSource = nil
-            setSrc(nextSrc)
+            isSetSourceOngoing = true
+            initializeSource(nextSource)
         }
     }
 
     @objc func setSrc(_ source: NSDictionary!) {
+        setSource(source, continuingQueue: false)
+    }
+
+    private func setSource(_ source: NSDictionary!, continuingQueue: Bool) {
+        // Only a queue handoff can inherit the interrupted item's eligibility.
+        // Clearing the queue later must not redirect it back to the old item.
+        resumePendingSource = continuingQueue && (interruptedItem != nil || resumePendingSource)
+        if !continuingQueue && permission == .requiresPlay {
+            permission = .allowed
+        }
+        interruptedItem = nil
+        lifecyclePausedItem = nil
+        lastActiveItem = nil
+        awaitingReady = nil
+        pausePlayer()
         if isSetSourceOngoing || nextSource != nil {
             handlePendingSource(source)
             return
@@ -884,7 +820,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
 
         isSetSourceOngoing = true
         initializeSource(source)
-
     }
 
     private func handlePendingSource(_ source: NSDictionary!) {
@@ -895,36 +830,23 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func initializeSource(_ source: NSDictionary!) {
-        DispatchQueue.global(qos: .default).async { [weak self] in
-            guard let self = self else { return }
-
-            self._source = VideoSource(source)
-
-            guard let sourceUri = self._source?.uri, !sourceUri.isEmpty else {
-                self.handleEmptySource()
-                return
-            }
-
-            if self._showNotificationControls {
-                DispatchQueue.main.async {
-                    self.cleanupNowPlaying()
-                }
-            }
-
-            if !self._isQueueMode {
-                self.removePlayerLayer()
-                self._playerObserver.player = nil
-                self._drmManager = nil
-                self._playerObserver.playerItem = nil
-            }
-
-            RCTVideoUtils.delay { [weak self] in
-                await self?.prepareAndSetupPlayer()
-            }
-
-            self._videoLoadStarted = true
-            self.applyNextSource()
+        _source = VideoSource(source)
+        guard let uri = _source?.uri, !uri.isEmpty else {
+            handleEmptySource()
+            return
         }
+
+        // Keep remote Pause attached to the player while a queue item loads.
+        if !_isQueueMode {
+            if _showNotificationControls { cleanupNowPlaying() }
+            removePlayerLayer()
+            _playerObserver.player = nil
+            _drmManager = nil
+            _playerObserver.playerItem = nil
+        }
+
+        _videoLoadStarted = true
+        prepareAndSetupPlayer()
     }
 
     private func handleEmptySource() {
@@ -949,17 +871,19 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func handlePlayerSetupError(_ error: Error) {
+        guard nextSource == nil else {
+            applyNextSource()
+            return
+        }
+        resumePendingSource = false
+        _player?.replaceCurrentItem(with: nil)
         onVideoError?(["error": error.localizedDescription])
         isSetSourceOngoing = false
-        applyNextSource()
-
         cleanupNowPlaying()
     }
 
     func preparePlayerItem() async throws -> AVPlayerItem {
         guard let source = _source else {
-            isSetSourceOngoing = false
-            applyNextSource()
             throw NSError(domain: "", code: 0, userInfo: nil)
         }
 
@@ -1021,8 +945,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             let asset = assetResult.asset,
             let assetOptions = assetResult.assetOptions
         else {
-            isSetSourceOngoing = false
-            applyNextSource()
             throw NSError(domain: "", code: 0, userInfo: nil)
         }
 
@@ -1082,6 +1004,16 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     func setupPlayer(playerItem: AVPlayerItem) async throws {
         guard isSetSourceOngoing else { return }
 
+        guard nextSource == nil else {
+            applyNextSource()
+            return
+        }
+
+        awaitingReady = playerItem
+        if resumePendingSource {
+            interruptedItem = playerItem
+            resumePendingSource = false
+        }
         configurePlayerItem(playerItem)
 
         if _player == nil {
@@ -1150,10 +1082,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 NowPlayingInfoCenterManager.shared.updateNowPlayingInfo()
             }
         }
-
-        if _isQueueMode && _playInBackground {
-            resumePlayer()
-        }
     }
 
     private func addUnwantedResumeObservers() {
@@ -1175,6 +1103,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     private func handleUnwantedRateChange(newRate: Float, oldRate: Float) {
         // This observer watches for unwanted rate changes (e.g., from AVPlayerViewController controls in PiP)
         // If the player resumed at the wrong rate (e.g., 1.0 when we want 1.5x), correct it immediately
+        guard canPlay, _player?.rate == newRate else { return }
         if newRate > 0 && oldRate == 0 {
             // Player just resumed from pause
             if newRate != _rate && _rate != 0 {
@@ -1199,7 +1128,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
     private func finalizePlayerSetup() {
         _playerObserver.player = _player
+        isSetSourceOngoing = false
         applyModifiers()
+        startIfReady()
         _player?.actionAtItemEnd = .none
 
         if #available(iOS 10.0, *) {
@@ -1216,9 +1147,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 _imaAdsManager.setUpAdsLoader()
             }
         #endif
-
-        isSetSourceOngoing = false
-        applyNextSource()
     }
 
     func playerItemPrepareText(
@@ -1356,16 +1284,51 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         ])
     }
 
-    @objc func setPaused(_ paused: Bool) {
+    // An imperative Play is a retry even when the prop has not changed.
+    // Its later Redux echo must not undo a remote Pause or retry a failure.
+    func setPausedFromCommand(_ paused: Bool) {
+        // Opposite commands can both arrive before either render. Consume
+        // intervening echoes until the prop catches up to the latest command.
+        if paused != pausedProp || pendingMirror != nil { pendingMirror = paused }
+        requestPause(paused)
+    }
 
+    @objc func setPaused(_ paused: Bool) {
+        let changed = paused != pausedProp
+        pausedProp = paused
+        if let pendingMirror {
+            if pendingMirror == paused { self.pendingMirror = nil }
+            return
+        }
+        guard changed else { return }
+        requestPause(paused)
+    }
+
+    @discardableResult
+    func requestPause(_ paused: Bool) -> Bool {
+        let needsActivation = permission != .allowed || interruptedItem != nil ||
+            AudioSessionManager.shared.activationDeferred
+        interruptedItem = nil
+        resumePendingSource = false
+        lifecyclePausedItem = nil
+        _paused = paused
         if paused {
+            lastActiveItem = nil
             handlePause()
         } else {
+            if needsActivation {
+                permission = .requiresPlay
+                guard reactivateAudioSession() else {
+                    pausePlayer()
+                    reportPlaybackState(false)
+                    return false
+                }
+                permission = .allowed
+            }
             handleResume()
         }
-
-        _paused = paused
         AudioSessionManager.shared.playerPropertiesChanged(view: self)
+        return true
     }
 
     private func handlePause() {
@@ -1379,7 +1342,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     private func handleResume() {
-        guard !_audioSessionInterrupted else { return }
+        guard canPlay else { return }
 
         if _player?.rate == 0 {
             configureAudioSession()
@@ -1390,21 +1353,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 _imaAdsManager.getAdsManager()?.resume()
             #endif
         } else {
-            if #available(iOS 10.0, *), !_automaticallyWaitsToMinimizeStalling {
-                _player?.playImmediately(atRate: _rate)
-            } else {
-                resumePlayer()
-            }
-
-            // Ensure rate is applied after resume with a longer delay
-            // This handles cases where the native player might reset rate
-            if _rate != 1.0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    if self._player?.rate != self._rate {
-                        self._player?.rate = self._rate
-                    }
-                }
-            }
+            resumePlayer()
         }
     }
 
@@ -1422,25 +1371,16 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         RCTPlayerOperations.seek(
             player: player,
             playerItem: item,
-            paused: _paused,
             seekTime: time.floatValue,
             seekTolerance: tolerance.floatValue
-        ) { [weak self] _ in
-            guard let self else { return }
+        ) { [weak self, weak player] finished in
+            guard let self, let player, player === self._player, item === player.currentItem,
+                finished else { return }
 
             self._playerObserver.addTimeObserverIfNotSet()
-
-            // Note: RCTPlayerOperations.seek now handles pause/resume and rate restoration
-            // No need to call setPaused here as it might interfere
-
-            // Safety net: ensure rate is correct after a delay
-            // This handles edge cases where the immediate restoration didn't work
-            if !self._paused && self._rate != 1.0 {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                    if self._player?.rate != self._rate {
-                        self._player?.rate = self._rate
-                    }
-                }
+            // Seeking does not pause AVPlayer. Correct drift only if still playing.
+            if self.canPlay, player.rate > 0, player.rate != self._rate {
+                player.rate = self._rate
             }
 
             self.onVideoSeek?([
@@ -1457,10 +1397,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
 
     @objc func setRate(_ rate: Float) {
         _rate = rate
-        // Always apply rate if player is playing (not paused)
-        // This ensures rate changes are applied even during playback
-        if _player?.rate != 0 {
-            _player?.rate = rate
+        if let player = _player, player.rate != 0, canPlay || rate == 0 {
+            player.rate = rate
         }
         // Note: If paused, rate will be applied by resumePlayer() when playback resumes
     }
@@ -1534,7 +1472,6 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         setResizeMode(_resizeMode)
         setRepeat(_repeat)
         setControls(_controls)
-        setPaused(_paused)
         setAllowsExternalPlayback(_allowsExternalPlayback)
     }
 
@@ -2235,6 +2172,20 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         }
     }
 
+    // Only installation or readiness owns startup. Ordinary modifier updates
+    // (foreground, volume, fullscreen) cannot replay a stopped item.
+    private func startIfReady() {
+        guard let item = awaitingReady, item === _player?.currentItem,
+            item.status == .readyToPlay, !isSetSourceOngoing else { return }
+        awaitingReady = nil
+        guard canPlay else { return }
+        if AudioSessionManager.shared.activationDeferred {
+            requestPause(false)
+        } else {
+            handleResume()
+        }
+    }
+
     func handleReadyToPlay() {
         guard let playerItem = _playerItem, let source = _source else { return }
 
@@ -2247,6 +2198,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         playerItem: AVPlayerItem,
         source: VideoSource
     ) async {
+        guard playerItem === _player?.currentItem, !isSetSourceOngoing else { return }
         if _pendingSeek {
             setSeek(NSNumber(value: _pendingSeekTime), NSNumber(value: 100))
             _pendingSeek = false
@@ -2261,9 +2213,11 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             await dispatchVideoLoadEvent(playerItem: playerItem, source: source)
         }
 
+        guard playerItem === _player?.currentItem, !isSetSourceOngoing else { return }
         _videoLoadStarted = false
         _playerObserver.attachPlayerEventListeners()
         applyModifiers()
+        startIfReady()
 
         // Update Now Playing info when player item is ready
         if _showNotificationControls, let player = _player {
@@ -2391,8 +2345,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             to: seekTime,
             toleranceBefore: CMTime.zero,
             toleranceAfter: CMTime.zero
-        ) { [weak self] _ in
-            self?.applyModifiers()
+        ) { [weak self] finished in
+            guard let self, finished, item === self._player?.currentItem else { return }
+            self.resumePlayer()
         }
     }
 
@@ -2458,22 +2413,33 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
 
     func handleTimeControlStatusChange(
         player: AVPlayer,
-        change: NSKeyValueObservedChange<AVPlayer.TimeControlStatus>
+        change _: NSKeyValueObservedChange<AVPlayer.TimeControlStatus>
     ) {
-        guard player.timeControlStatus != change.oldValue,
-            [.paused, .playing].contains(player.timeControlStatus)
-        else { return }
+        guard player === _player, let item = player.currentItem else { return }
+        let status = player.timeControlStatus
+        if status == .waitingToPlayAtSpecifiedRate {
+            lastActiveItem = item
+            waitingItem = item
+            return
+        }
+        let stoppedWaiting = waitingItem === item
+        waitingItem = nil
+        let isPlaying = status == .playing
+        if isPlaying {
+            guard permission == .allowed, interruptedItem == nil, !isSetSourceOngoing else {
+                pausePlayer()
+                return
+            }
+            // AVKit controls can start playback directly.
+            lastActiveItem = item
+            _paused = false
+        }
+        guard _isPlaying != isPlaying || (!isPlaying && stoppedWaiting) else { return }
+        reportPlaybackState(isPlaying)
+    }
 
-        let isPlaying = player.timeControlStatus == .playing
-
-        guard _isPlaying != isPlaying else { return }
-
+    private func reportPlaybackState(_ isPlaying: Bool) {
         _isPlaying = isPlaying
-
-        // Always sync _paused state when playback state changes
-        // This is needed for PiP mode where controls might pause/resume the player
-        _paused = !isPlaying
-
         onVideoPlaybackStateChanged?([
             "isPlaying": isPlaying,
             "isSeeking": _pendingSeek,
@@ -2624,6 +2590,8 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
     }
 
     @objc func handlePlayerItemDidReachEnd(notification: NSNotification!) {
+        guard let item = notification.object as? AVPlayerItem, item === _player?.currentItem,
+            !isSetSourceOngoing else { return }
         sendProgressUpdate(didEnd: true)
         onVideoEnd?(["target": reactTag as Any])
 
@@ -2642,6 +2610,9 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
             return
         }
 
+        interruptedItem = nil
+        lastActiveItem = nil
+        lifecyclePausedItem = nil
         pausePlayer()
     }
 

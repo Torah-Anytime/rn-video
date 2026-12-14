@@ -55,7 +55,7 @@ class NowPlayingInfoCenterManager {
         let debounceTime: CFTimeInterval = isQueueTransition ? 0.3 : (videoView?._isQueueMode == true ? 1.0 : 0.3)
         
         // Skip registration if too frequent
-        if currentTime - lastRegistrationTime < debounceTime {
+        if currentPlayer == player && currentTime - lastRegistrationTime < debounceTime {
             // Update video view reference for metadata updates even if registration is skipped
             if currentVideoView !== videoView {
                 currentVideoView = videoView
@@ -234,39 +234,29 @@ class NowPlayingInfoCenterManager {
     }
     
     // MARK: - Command Target Factories
-    private func createPlayTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let self = self, let player = self.currentPlayer, player.rate == 0 else {
-                return .commandFailed
-            }
-
-            // Preserve playback rate when resuming from remote controls
-            let rate = self.currentVideoView?.getRate() ?? 1.0
-            if #available(iOS 10.0, *), rate != 1.0 {
-                player.playImmediately(atRate: rate)
-            } else {
-                player.play()
-                if rate != 1.0 {
-                    player.rate = rate
-                }
-            }
-
-            self.updateNowPlayingInfo()
-            return .success
-        }
-    }
-    
-    private func createPauseTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let player = self?.currentPlayer, player.rate != 0 else {
-                return .commandFailed
-            }
+    // A Pause at rate zero still cancels an interruption or a pending start.
+    func handleRemotePause(_ paused: Bool? = nil) -> MPRemoteCommandHandlerStatus {
+        guard let player = currentPlayer else { return .commandFailed }
+        let pause = paused ?? (player.rate != 0)
+        if let view = AudioSessionManager.shared.view(for: player) {
+            guard view.requestPause(pause) else { return .commandFailed }
+        } else if pause {
             player.pause()
-            self?.updateNowPlayingInfo()
-            return .success
+        } else {
+            player.play()
         }
+        updateNowPlayingInfo()
+        return .success
     }
-    
+
+    private func createPlayTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        { [weak self] _ in self?.handleRemotePause(false) ?? .commandFailed }
+    }
+
+    private func createPauseTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
+        { [weak self] _ in self?.handleRemotePause(true) ?? .commandFailed }
+    }
+
     private func createPreviousTrackTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
         return { [weak self] _ in
             guard let self = self else { return .commandFailed }
@@ -316,31 +306,9 @@ class NowPlayingInfoCenterManager {
     }
     
     private func createTogglePlayPauseTarget() -> (MPRemoteCommandEvent) -> MPRemoteCommandHandlerStatus {
-        return { [weak self] _ in
-            guard let self = self, let player = self.currentPlayer else {
-                return .commandFailed
-            }
-
-            if player.rate == 0 {
-                // Preserve playback rate when resuming from remote controls
-                let rate = self.currentVideoView?.getRate() ?? 1.0
-                if #available(iOS 10.0, *), rate != 1.0 {
-                    player.playImmediately(atRate: rate)
-                } else {
-                    player.play()
-                    if rate != 1.0 {
-                        player.rate = rate
-                    }
-                }
-            } else {
-                player.pause()
-            }
-
-            self.updateNowPlayingInfo()
-            return .success
-        }
+        { [weak self] _ in self?.handleRemotePause() ?? .commandFailed }
     }
-    
+
     // MARK: - Now Playing Info Updates
     private func debouncedUpdateNowPlayingInfo() {
         DispatchQueue.main.async { [weak self] in
