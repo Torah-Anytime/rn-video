@@ -5,7 +5,8 @@ class AudioSessionManager {
     static let shared = AudioSessionManager()
 
     private var videoViews = NSHashTable<RCTVideo>.weakObjects()
-    private var isAudioSessionActive = false
+    private(set) var isAudioSessionActive = false
+    private(set) var activationDeferred = false
     private var remoteControlEventsActive = false
 
     private var isAudioSessionManagementDisabled: Bool {
@@ -37,6 +38,10 @@ class AudioSessionManager {
     }
 
     // MARK: - Public API
+
+    func view(for player: AVPlayer) -> RCTVideo? {
+        videoViews.allObjects.first { $0._player === player }
+    }
 
     func registerView(view: RCTVideo) {
         if videoViews.contains(view) {
@@ -263,16 +268,24 @@ class AudioSessionManager {
         return .playback
     }
 
-    private func activateAudioSession() {
-        if isAudioSessionActive {
-            return
+    @discardableResult
+    func activateAudioSession(force: Bool = false) -> Bool {
+        guard !isAudioSessionManagementDisabled else { return true }
+        if !force {
+            guard !activationDeferred else { return false }
+            if isAudioSessionActive { return true }
         }
 
         do {
             try AVAudioSession.sharedInstance().setActive(true)
             isAudioSessionActive = true
+            activationDeferred = false
+            return true
         } catch {
+            isAudioSessionActive = false
+            if force { activationDeferred = true }
             print("Failed to activate audio session: \(error.localizedDescription)")
+            return false
         }
     }
 
@@ -302,22 +315,11 @@ class AudioSessionManager {
             return
         }
 
-        switch type {
-        case .began:
-            // Audio session interrupted, nothing to do as players will pause automatically
-            break
-
-        case .ended:
-            // Interruption ended, check if we should resume audio session
-            if let optionsValue = userInfo[AVAudioSessionInterruptionOptionKey] as? UInt {
-                let options = AVAudioSession.InterruptionOptions(rawValue: optionsValue)
-                if options.contains(.shouldResume) {
-                    updateAudioSessionConfiguration()
-                }
-            }
-
-        @unknown default:
-            break
+        // iOS deactivates the shared session. Route and Now Playing updates
+        // must wait for an eligible view to request playback again.
+        if type == .began {
+            isAudioSessionActive = false
+            activationDeferred = true
         }
     }
 

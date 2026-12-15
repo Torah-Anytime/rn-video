@@ -30,6 +30,7 @@ protocol RCTPlayerObserverHandler: RCTPlayerObserverHandlerObjc {
     func handleLegibleOutput(strings: [NSAttributedString])
     func handlePictureInPictureEnter()
     func handlePictureInPictureExit()
+    func resumeAfterFullscreenExit(item: AVPlayerItem)
     func handleRestoreUserInterfaceForPictureInPictureStop()
 }
 
@@ -327,13 +328,10 @@ class RCTPlayerObserver: NSObject, AVPlayerItemMetadataOutputPushDelegate, AVPla
             _: AVPlayerViewController,
             willEndFullScreenPresentationWithAnimationCoordinator coordinator: UIViewControllerTransitionCoordinator
         ) {
-            // iOS automatically pauses videos after exiting fullscreen,
-            // but it's better if we resume playback
-            let wasPlaying = player?.timeControlStatus == .playing
-
+            guard player?.timeControlStatus == .playing, let item = player?.currentItem else { return }
             coordinator.animate(alongsideTransition: nil) { [weak self] context in
-                guard let self, !context.isCancelled, wasPlaying else { return }
-                self.player?.play()
+                guard !context.isCancelled else { return }
+                self?._handlers?.resumeAfterFullscreenExit(item: item)
             }
         }
     #endif

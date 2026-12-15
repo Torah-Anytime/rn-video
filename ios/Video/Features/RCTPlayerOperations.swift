@@ -129,7 +129,7 @@ enum RCTPlayerOperations {
     }
 
     static func seek(
-        player: AVPlayer, playerItem: AVPlayerItem, paused: Bool, seekTime: Float,
+        player: AVPlayer, playerItem: AVPlayerItem, seekTime: Float,
         seekTolerance: Float, completion: @escaping (Bool) -> Void
     ) {
         let timeScale = 1000
@@ -144,20 +144,9 @@ enum RCTPlayerOperations {
             return
         }
 
-        // DON'T PAUSE - AVPlayer can seek while playing
-        // Save current rate to restore after seek completes
-        let savedRate = player.rate
-        let wasPlaying = savedRate > 0
-
         player.seek(
             to: cmSeekTime, toleranceBefore: tolerance, toleranceAfter: tolerance,
-            completionHandler: { (finished: Bool) in
-                // Restore playback rate after seek
-                if wasPlaying && player.rate != savedRate {
-                    player.rate = savedRate
-                }
-                completion(finished)
-            }
+            completionHandler: completion
         )
     }
 }

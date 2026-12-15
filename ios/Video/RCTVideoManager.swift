@@ -54,7 +54,7 @@ class RCTVideoManager: RCTViewManager {
     @objc(setPlayerPauseStateCmd:paused:)
     func setPlayerPauseStateCmd(_ reactTag: NSNumber, paused: Bool) {
         performOnVideoView(withReactTag: reactTag, callback: { videoView in
-            videoView?.setPaused(paused)
+            videoView?.setPausedFromCommand(paused)
         })
     }
 
