@@ -182,6 +182,43 @@ func check(_ name: String, expected: [Float] = [], expectedPlayingEvents: Int? =
     }
 }
 
+func withCarPlay(_ actions: () -> Void) {
+    let original = NowPlayingInfoCenterManager.carPlayHandlesResume
+    NowPlayingInfoCenterManager.carPlayHandlesResume = { true }
+    defer { NowPlayingInfoCenterManager.carPlayHandlesResume = original }
+    actions()
+}
+
+check("CarPlay owns Play and Toggle but direct Pause still stops playback", expectedEvents: [false]) { view in
+    let center = NowPlayingInfoCenterManager.shared
+    center.registerPlayer(player: view.spy, videoView: view)
+    defer { center.removePlayer(player: view.spy) }
+    withCarPlay {
+        precondition(center.handleRemotePause() == .success && view.spy.rate == 1)
+        precondition(center.handleRemotePause(true) == .success && view.spy.rate == 0)
+        precondition(center.handleRemotePause(false) == .success)
+        precondition(center.handleRemotePause() == .success)
+    }
+}
+check("CarPlay disconnect before end still requires authorized Play", expected: [1.75],
+      expectedEvents: [true]) { view in
+    withCarPlay { view.interrupt(.began) }
+    precondition(view.spy.rate == 0)
+    view.setRate(1.75)
+    view.interrupt(.ended, options: .shouldResume)
+    view.foreground()
+    precondition(view.activationAttempts == 0 && view.spy.starts.isEmpty)
+    view.bridgePause(false)
+    precondition(view.activationAttempts == 1)
+}
+check("CarPlay connects during interruption", expectedEvents: [false]) { view in
+    view.systemPause()
+    view.interrupt(.began)
+    withCarPlay { view.interrupt(.ended, options: .shouldResume) }
+    view.foreground()
+    precondition(view.activationAttempts == 0)
+}
+
 check("end without begin") { view in
     view.interrupt(.ended, options: .shouldResume)
 }

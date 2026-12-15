@@ -28,7 +28,6 @@ import androidx.media3.session.MediaSessionService;
 import androidx.media3.session.MediaStyleNotificationHelper;
 import androidx.media3.session.SessionCommand;
 
-import com.brentvatne.react.R;
 import com.google.common.collect.ImmutableList;
 import com.google.common.util.concurrent.FutureCallback;
 import com.google.common.util.concurrent.Futures;
@@ -108,7 +107,6 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
      * @throws IllegalStateException if the service fails to create the MediaSession
      * @see #shouldShowNotification()
      */
-    @SuppressLint("ForegroundServiceType")
     public void setup(Player player) {
         Log.i(TAG, "CPNM created with player " + player);
         if (this.player != null && player != this.player) {
@@ -121,16 +119,16 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
 
         addSession(mediaSession);
 
-        if (shouldShowNotification()) {
-            Notification notification;
-            try {
-                notification = buildNotification(mediaSession);
-            } catch (Exception e) {
-                Log.w(TAG, "Exception thrown when building notification, running without notifications");
-                return;
-            }
-            startForeground(player.hashCode(), notification);
-            isForegroundServiceActive = true;
+        ensurePlaybackNotification();
+    }
+
+    // A denied start can leave playback running without further Media3 events.
+    // Retry on return to the app, without creating a second session.
+    void ensurePlaybackNotification() {
+        if (isForegroundServiceActive || mediaSession == null || !player.getPlayWhenReady()) return;
+        int state = player.getPlaybackState();
+        if (state == Player.STATE_READY || state == Player.STATE_BUFFERING) {
+            onUpdateNotification(mediaSession, true);
         }
     }
 
@@ -151,9 +149,12 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
     @Override
     public boolean onUnbind(Intent intent) {
         Log.d(TAG, "CPNM Unbind");
-        if(mediaSession!=null){
+        if (mediaSession != null) {
             artworkRequestVersion++;
-            removeSession(mediaSession);
+            MediaSession previous = mediaSession;
+            mediaSession = null;
+            removeSession(previous);
+            previous.release();
         }
         stopSelf();
         return super.onUnbind(intent);
@@ -176,30 +177,12 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
         this.player = null;
     }
 
-    @SuppressLint("ForegroundServiceType")
     @Override
     public int onStartCommand(@Nullable Intent intent, int flags, int startId) {
-        // Create notification channel
-        NotificationManager manager = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            manager.createNotificationChannel(
-                    new NotificationChannel(NOTIFICATION_CHANEL_ID, NOTIFICATION_CHANEL_ID,
-                            NotificationManager.IMPORTANCE_LOW)
-            );
-        }
-
-        // Build placeholder notification
-        Notification placeholderNotification = new NotificationCompat.Builder(this, NOTIFICATION_CHANEL_ID)
-                .setSmallIcon(androidx.media3.session.R.drawable.media3_icon_circular_play)
-                .setContentTitle(getString(R.string.media_playback_notification_title))
-                .setContentText(getString(R.string.media_playback_notification_text))
-                .build();
-
-        // CRITICAL: Must call startForeground() immediately
-        startForeground(1, placeholderNotification);
-        isForegroundServiceActive = true;
-
-        return super.onStartCommand(intent, flags, startId);
+        // Promotion already happened synchronously with the request. A restarted
+        // service has no bound player to justify a placeholder notification.
+        super.onStartCommand(intent, flags, startId);
+        return START_NOT_STICKY;
     }
 
     /**
@@ -222,6 +205,7 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
     @SuppressLint("ForegroundServiceType")
     @Override
     public void onUpdateNotification(@NonNull MediaSession session, boolean startInForegroundRequired) {
+        if (session != mediaSession) return;
         if (!shouldShowNotification()) {
             Log.d(TAG, "Skipping notification update - external controller active");
             // If we were showing notifications but now shouldn't, stop foreground service
@@ -247,8 +231,19 @@ public class CentralizedPlaybackNotificationManager extends MediaSessionService 
         }
 
         if (startInForegroundRequired && !isForegroundServiceActive) {
-            startForeground(player.hashCode(), notification);
-            isForegroundServiceActive = true;
+            try {
+                // Match Media3's start-and-promote sequence. Android can deny either
+                // call if the app lost foreground eligibility while binding.
+                ContextCompat.startForegroundService(this, new Intent(this, getClass()));
+                startForeground(player.hashCode(), notification);
+                isForegroundServiceActive = true;
+            } catch (IllegalStateException denied) {
+                // ForegroundServiceStartNotAllowedException on Android 12+. Drop
+                // the started state but keep the binding for the next playback event.
+                Log.w(TAG, "Playback foreground service start denied", denied);
+                artworkRequestVersion++;
+                stopSelf();
+            }
         } else {
             manager.notify(player.hashCode(), notification);
         }
