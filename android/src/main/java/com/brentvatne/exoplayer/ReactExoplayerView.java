@@ -398,6 +398,9 @@ public class ReactExoplayerView extends FrameLayout implements
         if (!playInBackground || !isInBackground) {
             setPlayWhenReady(!isPaused);
         }
+        if (player instanceof CentralizedPlaybackManager) {
+            ((CentralizedPlaybackManager) player).retryPlaybackNotification();
+        }
         isInBackground = false;
 
         // Register phone state listener for call interruption handling

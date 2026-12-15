@@ -19,6 +19,7 @@ import android.view.TextureView;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
 import androidx.media3.common.AudioAttributes;
+import androidx.media3.common.C;
 import androidx.media3.common.AuxEffectInfo;
 import androidx.media3.common.DeviceInfo;
 import androidx.media3.common.Effect;
@@ -121,7 +122,17 @@ public class CentralizedPlaybackManager extends Service implements ExoPlayer {
         // Build the player
         Log.d(TAG, "Setting up the player on " + this.getApplicationContext());
         this.player = new ExoPlayer.Builder(this).setMediaSourceFactory(getCustomMediaSourceFactory()).build();
-        this.player.setAudioAttributes(AudioAttributes.DEFAULT, true);
+        // Lectures are speech. media3's AudioFocusManager only pauses on
+        // AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK (what notification sounds request)
+        // when contentType == AUDIO_CONTENT_TYPE_SPEECH; with AudioAttributes.DEFAULT
+        // (contentType UNKNOWN) it ducks the volume instead, so lectures kept
+        // playing under notifications. Focus itself stays player-managed
+        // (handleAudioFocus = true), so playback resumes when focus returns.
+        AudioAttributes speechAttributes = new AudioAttributes.Builder()
+                .setUsage(C.USAGE_MEDIA)
+                .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
+                .build();
+        this.player.setAudioAttributes(speechAttributes, true);
     }
 
     //===== Notification Management =====
@@ -186,12 +197,8 @@ public class CentralizedPlaybackManager extends Service implements ExoPlayer {
                         Intent intent = new Intent(getApplicationContext(), CentralizedPlaybackNotificationManager.class);
                         intent.setAction(MediaSessionService.SERVICE_INTERFACE);
 
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                            getApplicationContext().startForegroundService(intent);
-                        } else {
-                            getApplicationContext().startService(intent);
-                        }
-
+                        // Binding creates the session. Only request foreground service status
+                        // once we have a playback notification ready to post.
                         int flags;
                         if (Build.VERSION.SDK_INT >= 29) {
                             flags = Context.BIND_AUTO_CREATE | Context.BIND_INCLUDE_CAPABILITIES;
@@ -207,6 +214,10 @@ public class CentralizedPlaybackManager extends Service implements ExoPlayer {
             }
         };
         player.addListener(this.notificationsBindingListener);
+    }
+
+    void retryPlaybackNotification() {
+        if (cpnmBinder != null) cpnmBinder.manager.ensurePlaybackNotification();
     }
 
     private void unbindNotificationService() {

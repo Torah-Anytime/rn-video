@@ -705,6 +705,15 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
         switch type {
         case .began:
             guard permission == .allowed, _player?.currentItem != nil || isSetSourceOngoing else { return }
+            if NowPlayingInfoCenterManager.carPlayHandlesResume() {
+                // CarPlay sends the interruption Pause and authorizes the next Play,
+                // even if its scene disconnects before the interruption ends.
+                permission = .requiresPlay
+                _isPlaying = false
+                waitingItem = nil
+                requestPause(true)
+                return
+            }
             permission = .interrupted
             guard !_paused, _rate != 0 else { return }
             if isSetSourceOngoing {
@@ -729,6 +738,7 @@ class RCTVideo: UIView, RCTVideoPlayerViewControllerDelegate,
                 rawValue: userInfo[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             )
             guard eligible, !_paused, options.contains(.shouldResume), _rate != 0,
+                !NowPlayingInfoCenterManager.carPlayHandlesResume(),
                 reactivateAudioSession() else { return }
             permission = .allowed
             handleResume()

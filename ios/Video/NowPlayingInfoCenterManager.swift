@@ -1,5 +1,8 @@
 import Foundation
 import MediaPlayer
+#if os(iOS)
+import CarPlay
+#endif
 
 class NowPlayingInfoCenterManager {
     static let shared = NowPlayingInfoCenterManager()
@@ -234,8 +237,20 @@ class NowPlayingInfoCenterManager {
     }
     
     // MARK: - Command Target Factories
+    // The host's CarPlay command handler checks access before resuming either player.
+    static var carPlayHandlesResume: () -> Bool = {
+        #if os(iOS)
+        let connected = { UIApplication.shared.connectedScenes.contains { $0 is CPTemplateApplicationScene } }
+        return Thread.isMainThread ? connected() : DispatchQueue.main.sync(execute: connected)
+        #else
+        return false
+        #endif
+    }
+
     // A Pause at rate zero still cancels an interruption or a pending start.
     func handleRemotePause(_ paused: Bool? = nil) -> MPRemoteCommandHandlerStatus {
+        // Play and Toggle both have a CarPlay handler. Always honor a direct Pause.
+        if paused != true && Self.carPlayHandlesResume() { return .success }
         guard let player = currentPlayer else { return .commandFailed }
         let pause = paused ?? (player.rate != 0)
         if let view = AudioSessionManager.shared.view(for: player) {
