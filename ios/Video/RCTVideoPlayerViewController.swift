@@ -57,14 +57,6 @@ class RCTVideoPlayerViewController: AVPlayerViewController, UIGestureRecognizerD
         return true
     }
 
-    // Override to prevent unwanted transition animations
-    override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {
-        // Don't call super to prevent default transition animations
-        coordinator.animate(alongsideTransition: nil) { _ in
-            // No animation
-        }
-    }
-
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         configureGestureRecognizers()
